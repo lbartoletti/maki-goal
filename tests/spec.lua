@@ -265,6 +265,32 @@ case("unreadable review verdict blocks as review_unverifiable", function()
   eq(#Core.evaluate(st, cfg({ require_review = true })), 0)
 end)
 
+case("inline evidence in content counts when the field is filtered", function()
+  -- The installed todo_write schema (brew 0.7.4)
+  -- has additionalProperties=false without `evidence`, so the field is
+  -- stripped before ToolDone. Inline "evidence:" in content is the proof
+  -- carrier that survives every binary.
+  eq(Core.todo_evidence({ content = "a", status = "completed", evidence = "field proof" }), "field proof")
+  eq(Core.todo_evidence({ content = "a — evidence: cargo test 42 passed", status = "completed" }), "cargo test 42 passed")
+  eq(Core.todo_evidence({ content = "a: preuve: VID-123 ok", status = "completed" }), "VID-123 ok")
+  eq(Core.todo_evidence({ content = "a EVIDENCE: measured 74%", status = "completed" }), "measured 74%")
+  eq(Core.todo_evidence({ content = "a", status = "completed" }), nil)
+  eq(Core.todo_evidence({ content = "a evidence:   ", status = "completed" }), nil)
+
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "inline — evidence: bash echo -> 4", status = "completed" },
+    { content = "bare", status = "completed" },
+  } }, false, true)
+  Core.on_tool(st, "edit", { path = "x.py" }, false, true)
+  Core.on_tool(st, "bash", { command = GATE }, false, true)
+  st.last_text = "All tests pass."
+  local reasons = Core.evaluate(st, cfg({ require_evidence = true }))
+  eq(#reasons, 1)
+  has(reasons[1], "todo_no_evidence: bare")
+end)
+
 case("default budget is ten continuations", function()
   eq(Core.new_state("x").max_continuations, 10)
   eq(Core.new_state("x", 3).max_continuations, 3)

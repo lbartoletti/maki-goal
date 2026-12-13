@@ -43,8 +43,10 @@ dispatched there):
 
 - **Todos closed.** No `pending`/`in_progress` items.
 - **Evidence (optional).** With `require_evidence`, every *completed*
-  todo must carry a non-empty `evidence` field; a closed item without
-  proof stays a blocker (`todo_no_evidence: …`). Adopted from
+  todo must carry proof — an `evidence` field when the binary's
+  `todo_write` schema exposes it, or inline in `content` as
+  `evidence: <proof>` (`preuve:` accepted) otherwise. A closed item
+  without proof stays a blocker (`todo_no_evidence: …`). Adopted from
   `g4bwy/maki-goal` task contracts.
 - **Gate command fresh (optional).** `gate_command` must have run green
   **after the last edit**. Matching is segment-based and quote-aware:
@@ -91,10 +93,12 @@ abandon phrases, state restore) is pure Lua (`goal_core.lua`) covered by
 ## Known limits
 
 - **`require_evidence` needs the model to actually attach proof.**
-  The `todo_write` schema now declares an optional `evidence` field and
-  the tool description instructs attaching it on completion; the plugin
-  default stays `false`, so enable it (`plugins.goal.require_evidence`)
-  only once your todos carry proof. A completed item without it blocks.
+  Two carriers work (see Evidence above): the `evidence` field on fork
+  builds whose `todo_write` schema declares it, and inline
+  `evidence: …` in `content` everywhere else — the installed brew 0.7.4
+  schema has `additionalProperties=false` without the field, so it is
+  filtered before `ToolDone`. The plugin default
+  stays `false`; enable it only once your todos carry proof.
 - **No slash entry point in headless.** Use the `goal_set`/`goal_get`/
   `goal_update` tools there; `/goal` remains the TUI surface over the
   same state.

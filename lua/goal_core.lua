@@ -390,18 +390,46 @@ function M.open_todos(st)
   return open
 end
 
+-- Proof attached to a completed todo. Two carriers, in order:
+-- 1. the `evidence` field, when the todo_write schema exposes it (fork
+--    builds; the installed Homebrew 0.7.4 schema has
+--    additionalProperties=false without it, so the field is filtered
+--    before ToolDone);
+-- 2. an inline marker in `content`: "evidence: <proof>" (case-insensitive,
+--    also "preuve:"). This is the fallback that works with every binary.
+local function inline_evidence(content)
+  if type(content) ~= "string" then
+    return nil
+  end
+  local proof = content:match("[Ee][Vv][Ii][Dd][Ee][Nn][Cc][Ee]%s*:%s*(.+)$")
+    or content:match("[Pp][Rr][Ee][Uu][Vv][Ee]%s*:%s*(.+)$")
+  if proof and proof:match("%S") then
+    return proof
+  end
+  return nil
+end
+
+function M.todo_evidence(item)
+  if type(item) ~= "table" then
+    return nil
+  end
+  local ev = item.evidence
+  if type(ev) == "string" and ev:match("%S") then
+    return ev
+  end
+  return inline_evidence(item.content)
+end
+
 -- A completed todo without evidence does not prove its work (adopted from
 -- g4bwy/maki-goal task contracts): when cfg.require_evidence is set, a
--- closed item must carry a non-empty `evidence` field. todo_write items
--- may attach evidence via { content, status="completed", evidence="..." }.
+-- closed item must carry proof, as an `evidence` field or inline in
+-- content ("evidence: …"). The fork's todo_write schema gaining the field
+-- does not break this: the field simply wins when present.
 function M.unevidenced_todos(st)
   local out = {}
   for _, item in ipairs(st.todos or {}) do
-    if item.status == "completed" then
-      local ev = item.evidence
-      if type(ev) ~= "string" or ev:match("%S") == nil then
-        out[#out + 1] = item
-      end
+    if item.status == "completed" and M.todo_evidence(item) == nil then
+      out[#out + 1] = item
     end
   end
   return out
