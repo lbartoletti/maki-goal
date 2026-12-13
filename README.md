@@ -37,16 +37,19 @@ dispatched there):
 |---|---|
 | `goal_set { objective, max_continuations? }` | Start pursuing an objective in this session. |
 | `goal_get {}` | Status, open/evidenceless todos, exact unmet gates. |
-| `goal_update { action: pause|resume|clear }` | Lifecycle control. Completion is never declared by the model — the gates clear the goal on `TurnEnd`. |
+| `goal_update { action: pause|resume|clear|evidence, content?, evidence? }` | Lifecycle control + proof attachment. Completion is never declared by the model — the gates clear the goal on `TurnEnd`. |
 
 ## Gates (all must pass)
 
 - **Todos closed.** No `pending`/`in_progress` items.
 - **Evidence (optional).** With `require_evidence`, every *completed*
-  todo must carry proof — an `evidence` field when the binary's
-  `todo_write` schema exposes it, or inline in `content` as
-  `evidence: <proof>` (`preuve:` accepted) otherwise. A closed item
-  without proof stays a blocker (`todo_no_evidence: …`). Adopted from
+  todo must carry proof in the plugin's own state: attach it with
+  `goal_update {action="evidence", content=<exact todo content>,
+  evidence=<proof>}` when you close the item. Proof is keyed by todo
+  content in `goal.json` — never in the todo text (the core `todo_write`
+  schema has no evidence field on installed binaries, and inline markers
+  pollute titles; both were retired). A direct `evidence` field still
+  counts when a build exposes it. Adopted from
   `g4bwy/maki-goal` task contracts.
 - **Gate command fresh (optional).** `gate_command` must have run green
   **after the last edit**. Matching is segment-based and quote-aware:
@@ -92,13 +95,11 @@ abandon phrases, state restore) is pure Lua (`goal_core.lua`) covered by
 
 ## Known limits
 
-- **`require_evidence` needs the model to actually attach proof.**
-  Two carriers work (see Evidence above): the `evidence` field on fork
-  builds whose `todo_write` schema declares it, and inline
-  `evidence: …` in `content` everywhere else — the installed brew 0.7.4
-  schema has `additionalProperties=false` without the field, so it is
-  filtered before `ToolDone`. The plugin default
-  stays `false`; enable it only once your todos carry proof.
+- **`require_evidence` needs the model to attach proof via `goal_update`.**
+  Proof lives only in plugin state (`evidence_map` in `goal.json`),
+  keyed by exact todo content — renaming a todo orphans its proof
+  (`goal_get` lists orphans). The plugin default stays `false`; enable
+  it only once your workflow attaches proof at close time.
 - **No slash entry point in headless.** Use the `goal_set`/`goal_get`/
   `goal_update` tools there; `/goal` remains the TUI surface over the
   same state.

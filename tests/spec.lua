@@ -212,6 +212,9 @@ case("completed todo without evidence blocks only when required", function()
     { content = "proven", status = "completed", evidence = "cargo test: 42 passed" },
     { content = "open", status = "in_progress" },
   } }, false, true)
+  -- "blank"/"proven" prove via attached map entries (field alone is not
+  -- a carrier anymore except as a direct field read — see map case).
+  eq(Core.attach_evidence(st, "proven", "cargo test: 42 passed"), true)
   Core.on_tool(st, "edit", { path = "x.py" }, false, true)
   Core.on_tool(st, "bash", { command = GATE }, false, true)
   st.last_text = "All tests pass."
@@ -265,30 +268,52 @@ case("unreadable review verdict blocks as review_unverifiable", function()
   eq(#Core.evaluate(st, cfg({ require_review = true })), 0)
 end)
 
-case("inline evidence in content counts when the field is filtered", function()
-  -- The installed todo_write schema (brew 0.7.4)
-  -- has additionalProperties=false without `evidence`, so the field is
-  -- stripped before ToolDone. Inline "evidence:" in content is the proof
-  -- carrier that survives every binary.
-  eq(Core.todo_evidence({ content = "a", status = "completed", evidence = "field proof" }), "field proof")
-  eq(Core.todo_evidence({ content = "a — evidence: cargo test 42 passed", status = "completed" }), "cargo test 42 passed")
-  eq(Core.todo_evidence({ content = "a: preuve: VID-123 ok", status = "completed" }), "VID-123 ok")
-  eq(Core.todo_evidence({ content = "a EVIDENCE: measured 74%", status = "completed" }), "measured 74%")
-  eq(Core.todo_evidence({ content = "a", status = "completed" }), nil)
-  eq(Core.todo_evidence({ content = "a evidence:   ", status = "completed" }), nil)
-
+case("proof lives in the evidence map, keyed by todo content", function()
+  -- Proof is plugin state, never in the
+  -- todo. The core todo_write schema filters any evidence field on
+  -- installed binaries, and inline markers pollute titles — both retired.
   local st = Core.new_state("ship it")
   st._gate_command = GATE
   Core.on_tool(st, "todo_write", { todos = {
-    { content = "inline — evidence: bash echo -> 4", status = "completed" },
+    { content = "proven by map", status = "completed" },
     { content = "bare", status = "completed" },
+    { content = "field only", status = "completed", evidence = "direct field" },
   } }, false, true)
   Core.on_tool(st, "edit", { path = "x.py" }, false, true)
   Core.on_tool(st, "bash", { command = GATE }, false, true)
   st.last_text = "All tests pass."
+
+  -- Inline text no longer counts.
+  eq(Core.todo_evidence(st, { content = "x — evidence: inline", status = "completed" }), nil)
+  -- Field carrier still wins when a build exposes it.
+  eq(Core.todo_evidence(st, { content = "field only", status = "completed", evidence = "direct field" }), "direct field")
+  -- Before attaching: "proven by map" and "bare" lack proof
+  -- ("field only" proves via its direct field).
+  eq(#Core.unevidenced_todos(st), 2)
+
+  local ok_attached, aerr = Core.attach_evidence(st, "proven by map", "cargo test: 42 passed")
+  eq(ok_attached, true)
+  eq(aerr, nil)
+  eq(Core.todo_evidence(st, { content = "proven by map", status = "completed" }), "cargo test: 42 passed")
+  eq(#Core.unevidenced_todos(st), 1)
+
+  local no_proof, perr = Core.attach_evidence(st, "bare", "   ")
+  eq(no_proof, false)
+  has(perr, "non-empty")
+
   local reasons = Core.evaluate(st, cfg({ require_evidence = true }))
   eq(#reasons, 1)
   has(reasons[1], "todo_no_evidence: bare")
+
+  -- Proof for an unknown content is stored but reported as orphaned.
+  eq(Core.attach_evidence(st, "renamed away", "old proof"), true)
+  eq(#Core.orphan_evidence(st), 1)
+  eq(Core.orphan_evidence(st)[1], "renamed away")
+
+  -- Map persists through serialize/restore.
+  local back = Core.restore(Core.serialize(st))
+  eq(back.evidence_map["proven by map"], "cargo test: 42 passed")
+  eq(#Core.unevidenced_todos(back), 1)
 end)
 
 case("default budget is ten continuations", function()

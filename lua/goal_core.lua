@@ -207,6 +207,12 @@ function M.new_state(objective, max_continuations)
     last_task_seq = nil,
     review_seq = nil,
     todos = nil,
+    -- Proof lives in the plugin state, keyed by todo content — never in
+    -- the todo itself. todo_write's core schema has no evidence field on
+    -- installed binaries (additionalProperties=false filters it), and
+    -- stuffing proof into `content` pollutes the title. Attached via the
+    -- goal_update tool (action="evidence"), persisted with the goal.
+    evidence_map = {},
     last_text = nil,
   }
 end
@@ -225,6 +231,7 @@ function M.serialize(st)
     last_gate_ok_seq = st.last_gate_ok_seq,
     review_seq = st.review_seq,
     todos = st.todos,
+    evidence_map = st.evidence_map,
   }
 end
 
@@ -261,6 +268,15 @@ function M.restore(doc)
     if valid then
       st.todos = doc.todos
     end
+  end
+  if type(doc.evidence_map) == "table" then
+    local map = {}
+    for k, v in pairs(doc.evidence_map) do
+      if type(k) == "string" and type(v) == "string" and v:match("%S") then
+        map[k] = v
+      end
+    end
+    st.evidence_map = map
   end
   return st
 end
@@ -390,48 +406,70 @@ function M.open_todos(st)
   return open
 end
 
--- Proof attached to a completed todo. Two carriers, in order:
--- 1. the `evidence` field, when the todo_write schema exposes it (fork
---    builds; the installed Homebrew 0.7.4 schema has
---    additionalProperties=false without it, so the field is filtered
---    before ToolDone);
--- 2. an inline marker in `content`: "evidence: <proof>" (case-insensitive,
---    also "preuve:"). This is the fallback that works with every binary.
-local function inline_evidence(content)
-  if type(content) ~= "string" then
-    return nil
+-- Proof for a todo lives ONLY in the plugin state (evidence_map, keyed by
+-- exact todo content). The core todo_write schema carries no evidence
+-- field on installed binaries (additionalProperties=false filters it),
+-- and inline markers in `content` pollute titles;
+-- the map is attached via goal_update and persisted with the goal.
+function M.attach_evidence(st, content, proof)
+  if type(content) ~= "string" or content == "" then
+    return false, "content is required"
   end
-  local proof = content:match("[Ee][Vv][Ii][Dd][Ee][Nn][Cc][Ee]%s*:%s*(.+)$")
-    or content:match("[Pp][Rr][Ee][Uu][Vv][Ee]%s*:%s*(.+)$")
-  if proof and proof:match("%S") then
-    return proof
+  if type(proof) ~= "string" or proof:match("%S") == nil then
+    return false, "evidence must be non-empty proof text"
   end
-  return nil
+  st.evidence_map = st.evidence_map or {}
+  st.evidence_map[content] = proof
+  return true, nil
 end
 
-function M.todo_evidence(item)
-  if type(item) ~= "table" then
+function M.todo_evidence(st, item)
+  if type(st) ~= "table" or type(item) ~= "table" then
     return nil
   end
   local ev = item.evidence
   if type(ev) == "string" and ev:match("%S") then
     return ev
   end
-  return inline_evidence(item.content)
+  local map = st.evidence_map
+  if type(map) == "table" and type(item.content) == "string" then
+    local proof = map[item.content]
+    if type(proof) == "string" and proof:match("%S") then
+      return proof
+    end
+  end
+  return nil
 end
 
--- A completed todo without evidence does not prove its work (adopted from
--- g4bwy/maki-goal task contracts): when cfg.require_evidence is set, a
--- closed item must carry proof, as an `evidence` field or inline in
--- content ("evidence: …"). The fork's todo_write schema gaining the field
--- does not break this: the field simply wins when present.
+-- A completed todo without proof in the map does not prove its work
+-- (adopted from g4bwy/maki-goal task contracts): when
+-- cfg.require_evidence is set, a closed item must have map proof.
 function M.unevidenced_todos(st)
   local out = {}
   for _, item in ipairs(st.todos or {}) do
-    if item.status == "completed" and M.todo_evidence(item) == nil then
+    if item.status == "completed" and M.todo_evidence(st, item) == nil then
       out[#out + 1] = item
     end
   end
+  return out
+end
+
+-- Map entries whose content matches no current todo (renamed/removed
+-- items). Reported by goal_get so orphaned proof is visible, not silent.
+function M.orphan_evidence(st)
+  local present = {}
+  for _, item in ipairs(st.todos or {}) do
+    if type(item.content) == "string" then
+      present[item.content] = true
+    end
+  end
+  local out = {}
+  for content in pairs(st.evidence_map or {}) do
+    if not present[content] then
+      out[#out + 1] = content
+    end
+  end
+  table.sort(out)
   return out
 end
 

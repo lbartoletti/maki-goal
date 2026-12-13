@@ -371,6 +371,10 @@ local function goal_report(st)
   if #Core.unevidenced_todos(st) > 0 then
     lines[#lines + 1] = "unevidenced completed todos: " .. tostring(#Core.unevidenced_todos(st))
   end
+  local orphans = Core.orphan_evidence(st)
+  if #orphans > 0 then
+    lines[#lines + 1] = "orphaned evidence (no matching todo): " .. table.concat(orphans, ", ")
+  end
   if reasons and #reasons > 0 then
     lines[#lines + 1] = "unmet: " .. table.concat(reasons, "; ")
   else
@@ -438,14 +442,22 @@ maki.api.register_tool({
   plugin = "goal",
   kind = "execute",
   permission = "session_write",
-  description = [[Manage the current goal lifecycle: pause, resume, or clear it. Completion is never yours to declare — when every gate passes the plugin clears the goal itself on TurnEnd. Use pause to stop continuations, resume to re-arm, clear to drop the goal and its persisted state.]],
+  description = [[Manage the current goal lifecycle: pause, resume, clear, or attach proof to a completed todo. Completion is never yours to declare — when every gate passes the plugin clears the goal itself on TurnEnd. Use pause to stop continuations, resume to re-arm, clear to drop the goal and its persisted state. To prove a finished todo, call action="evidence" with its exact content and the proof (command output, file, measured figure): proof lives in goal state keyed by content, never in the todo text.]],
   schema = {
     type = "object",
     properties = {
       action = {
         type = "string",
-        enum = { "pause", "resume", "clear" },
-        description = "Lifecycle action. Required.",
+        enum = { "pause", "resume", "clear", "evidence" },
+        description = "Lifecycle action, or \"evidence\" to attach proof. Required.",
+      },
+      content = {
+        type = "string",
+        description = "Exact todo content the proof belongs to (action=\"evidence\" only).",
+      },
+      evidence = {
+        type = "string",
+        description = "Proof text: command + output summary, file path, or measured figure (action=\"evidence\" only).",
       },
     },
     required = { "action" },
@@ -468,6 +480,16 @@ maki.api.register_tool({
     end
     goals[sid] = st
     st._gate_command = opts.gate_command
+    if action == "evidence" then
+      local attached, aerr = Core.attach_evidence(st, input.content, input.evidence)
+      if not attached then
+        return { llm_output = "error: " .. tostring(aerr), is_error = true }
+      end
+      st.seq = st.seq + 1
+      save(sid)
+      hint(sid)
+      return { llm_output = "evidence attached for: " .. tostring(input.content) .. "\n" .. goal_report(st) }
+    end
     if action == "pause" then
       st.status = "paused"
       save(sid)
