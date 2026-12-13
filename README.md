@@ -98,8 +98,10 @@ abandon phrases, state restore) is pure Lua (`goal_core.lua`) covered by
 - **`require_evidence` needs the model to attach proof via `goal_update`.**
   Proof lives only in plugin state (`evidence_map` in `goal.json`),
   keyed by exact todo content — renaming a todo orphans its proof
-  (`goal_get` lists orphans). The plugin default stays `false`; enable
-  it only once your workflow attaches proof at close time.
+  (`goal_get` lists orphans). The map is consumed when the goal is
+  achieved: on success the plugin erases its state file (by design — an
+  achieved goal leaves no residue). The plugin default stays `false`;
+  enable it only once your workflow attaches proof at close time.
 - **No slash entry point in headless.** Use the `goal_set`/`goal_get`/
   `goal_update` tools there; `/goal` remains the TUI surface over the
   same state.
