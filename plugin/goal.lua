@@ -455,6 +455,10 @@ maki.api.register_tool({
         type = "string",
         description = "Exact todo content the proof belongs to (action=\"evidence\" only).",
       },
+      occurrence = {
+        type = "integer",
+        description = "Which item with that content to prove, 1-based among same-content items (default 1). Required to tell two identical todos apart; goal_get names the count when ambiguous.",
+      },
       evidence = {
         type = "string",
         description = "Proof text: command + output summary, file path, or measured figure (action=\"evidence\" only).",
@@ -481,14 +485,16 @@ maki.api.register_tool({
     goals[sid] = st
     st._gate_command = opts.gate_command
     if action == "evidence" then
-      local attached, aerr = Core.attach_evidence(st, input.content, input.evidence)
+      local attached, aerr = Core.attach_evidence(st, input.content, input.evidence, input.occurrence)
       if not attached then
         return { llm_output = "error: " .. tostring(aerr), is_error = true }
       end
       st.seq = st.seq + 1
       save(sid)
       hint(sid)
-      return { llm_output = "evidence attached for: " .. tostring(input.content) .. "\n" .. goal_report(st) }
+      local occ = tonumber(input.occurrence) or 1
+      local suffix = occ > 1 and (" (occurrence " .. occ .. ")") or ""
+      return { llm_output = "evidence attached for: " .. tostring(input.content) .. suffix .. "\n" .. goal_report(st) }
     end
     if action == "pause" then
       st.status = "paused"

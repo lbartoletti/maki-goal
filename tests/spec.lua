@@ -212,8 +212,8 @@ case("completed todo without evidence blocks only when required", function()
     { content = "proven", status = "completed", evidence = "cargo test: 42 passed" },
     { content = "open", status = "in_progress" },
   } }, false, true)
-  -- "blank"/"proven" prove via attached map entries (field alone is not
-  -- a carrier anymore except as a direct field read — see map case).
+  -- "blank"/"proven" prove via attached entries (field alone is not a
+  -- carrier anymore except as a direct field read — see map case).
   eq(Core.attach_evidence(st, "proven", "cargo test: 42 passed"), true)
   Core.on_tool(st, "edit", { path = "x.py" }, false, true)
   Core.on_tool(st, "bash", { command = GATE }, false, true)
@@ -294,7 +294,7 @@ case("proof lives in the evidence map, keyed by todo content", function()
   local ok_attached, aerr = Core.attach_evidence(st, "proven by map", "cargo test: 42 passed")
   eq(ok_attached, true)
   eq(aerr, nil)
-  eq(Core.todo_evidence(st, { content = "proven by map", status = "completed" }), "cargo test: 42 passed")
+  eq(Core.todo_evidence(st, st.todos[1]), "cargo test: 42 passed")
   eq(#Core.unevidenced_todos(st), 1)
 
   local no_proof, perr = Core.attach_evidence(st, "bare", "   ")
@@ -305,15 +305,84 @@ case("proof lives in the evidence map, keyed by todo content", function()
   eq(#reasons, 1)
   has(reasons[1], "todo_no_evidence: bare")
 
-  -- Proof for an unknown content is stored but reported as orphaned.
-  eq(Core.attach_evidence(st, "renamed away", "old proof"), true)
-  eq(#Core.orphan_evidence(st), 1)
-  eq(Core.orphan_evidence(st)[1], "renamed away")
+  -- Proof for an unknown content cannot attach (no such todo).
+  local ghost, gerr = Core.attach_evidence(st, "renamed away", "old proof")
+  eq(ghost, false)
+  has(gerr, "no todo with content")
 
-  -- Map persists through serialize/restore.
+  -- Identities and proofs persist through serialize/restore.
   local back = Core.restore(Core.serialize(st))
-  eq(back.evidence_map["proven by map"], "cargo test: 42 passed")
+  eq(back.evidence_by_id[st.todos[1]._goal_id], "cargo test: 42 passed")
+  eq(Core.todo_evidence(back, back.todos[1]), "cargo test: 42 passed")
   eq(#Core.unevidenced_todos(back), 1)
+end)
+
+case("renaming a todo keeps its proof (identity, not content)", function()
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "old name", status = "in_progress", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
+  eq(Core.attach_evidence(st, "old name", "partial proof 50%"), true)
+  local id_before = st.todos[1]._goal_id
+  -- Rename in place: same position, priority and status, new content.
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "new name", status = "in_progress", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
+  eq(st.todos[1]._goal_id, id_before)
+  eq(Core.todo_evidence(st, st.todos[1]), "partial proof 50%")
+  eq(#Core.orphan_evidence(st), 0)
+  -- Closing it later still sees the carried proof.
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "new name", status = "completed", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
+  eq(Core.todo_evidence(st, st.todos[1]), "partial proof 50%")
+end)
+
+case("identical contents get distinct proofs via occurrence", function()
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "dup", status = "completed" },
+    { content = "dup", status = "completed" },
+  } }, false, true)
+  local first, second = st.todos[1], st.todos[2]
+  eq(first._goal_id ~= second._goal_id, true)
+  eq(Core.attach_evidence(st, "dup", "proof for first", 1), true)
+  eq(Core.todo_evidence(st, first), "proof for first")
+  eq(Core.todo_evidence(st, second), nil)
+  eq(#Core.unevidenced_todos(st), 1)
+  eq(Core.attach_evidence(st, "dup", "proof for second", 2), true)
+  eq(Core.todo_evidence(st, second), "proof for second")
+  eq(#Core.unevidenced_todos(st), 0)
+  -- Out of range occurrence is an explicit error, not a silent first match.
+  local ok3, err3 = Core.attach_evidence(st, "dup", "third", 3)
+  eq(ok3, false)
+  has(err3, "out of range")
+  -- Default occurrence is 1.
+  eq(Core.attach_evidence(st, "dup", "proof updated"), true)
+  eq(Core.todo_evidence(st, first), "proof updated")
+  -- The two identical items keep distinct ids (and proofs) across writes.
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "dup", status = "completed" },
+    { content = "dup", status = "completed" },
+  } }, false, true)
+  eq(st.todos[1]._goal_id, first._goal_id)
+  eq(st.todos[2]._goal_id, second._goal_id)
+  eq(Core.todo_evidence(st, st.todos[2]), "proof for second")
+end)
+
+case("legacy content-keyed proof migrates to ids once", function()
+  local st = Core.new_state("ship it")
+  st.todos = { { content = "legacy", status = "completed" } }
+  st.evidence_map = { legacy = "old proof" }
+  local out = Core.refresh_todos(st, st.todos)
+  eq(Core.todo_evidence(st, out[1]), "old proof")
+  eq(st.evidence_map, nil)
+  eq(st.evidence_by_id[out[1]._goal_id], "old proof")
 end)
 
 case("default budget is ten continuations", function()

@@ -207,12 +207,17 @@ function M.new_state(objective, max_continuations)
     last_task_seq = nil,
     review_seq = nil,
     todos = nil,
-    -- Proof lives in the plugin state, keyed by todo content — never in
-    -- the todo itself. todo_write's core schema has no evidence field on
-    -- installed binaries (additionalProperties=false filters it), and
-    -- stuffing proof into `content` pollutes the title. Attached via the
-    -- goal_update tool (action="evidence"), persisted with the goal.
+    -- Proof lives in the plugin state — never in the todo itself.
+    -- todo_write's core schema has no evidence field on installed
+    -- binaries (additionalProperties=false filters it), and stuffing
+    -- proof into `content` pollutes the title. Keyed by a stable internal
+    -- todo id (see refresh_todos): renames keep their proof, and two
+    -- items sharing one content get distinct proofs via occurrence.
+    evidence_by_id = {},
+    -- Legacy content-keyed map (pre-id states). Migrated on first read:
+    -- each entry is assigned to the first matching todo id, then dropped.
     evidence_map = {},
+    next_todo_id = 1,
     last_text = nil,
   }
 end
@@ -232,6 +237,8 @@ function M.serialize(st)
     review_seq = st.review_seq,
     todos = st.todos,
     evidence_map = st.evidence_map,
+    evidence_by_id = st.evidence_by_id,
+    next_todo_id = st.next_todo_id,
   }
 end
 
@@ -278,7 +285,120 @@ function M.restore(doc)
     end
     st.evidence_map = map
   end
+  if type(doc.evidence_by_id) == "table" then
+    local by_id = {}
+    for k, v in pairs(doc.evidence_by_id) do
+      if type(v) == "string" and v:match("%S") then
+        local id = tonumber(k)
+        if id ~= nil and id == math.floor(id) and id >= 1 then
+          by_id[id] = v
+        end
+      end
+    end
+    st.evidence_by_id = by_id
+  end
+  st.next_todo_id = counter(doc.next_todo_id) or 1
+  -- Ids written into restored todos must never collide with fresh ones.
+  for _, item in ipairs(st.todos or {}) do
+    if type(item) == "table" and type(item._goal_id) == "number" and item._goal_id >= st.next_todo_id then
+      st.next_todo_id = item._goal_id + 1
+    end
+  end
   return st
+end
+
+local function as_id_list(ids)
+  local out = {}
+  for _, id in ipairs(ids or {}) do
+    out[#out + 1] = id
+  end
+  return out
+end
+
+-- Assign stable internal ids to a new todo list and carry proofs across
+-- renames. Matching runs per incoming item, in order:
+--   1. exact: same id carried in the payload (when the host round-trips
+--      our written todos back) — or same content+status with that id
+--      still unpaired;
+--   2. same content (any status), first unpaired;
+--   3. rename: same position, priority and status, new content — the
+--      proof follows the item, never a same-content twin by accident;
+--   4. fresh id.
+-- Status-only transitions ride on content matches (2), so closing an
+-- item keeps its identity. Unpaired old ids keep their proof in
+-- evidence_by_id and surface as orphans until a later write reuses them.
+function M.refresh_todos(st, incoming)
+  local old = st.todos or {}
+  local old_by_id = {}
+  for _, item in ipairs(old) do
+    if type(item) == "table" and type(item._goal_id) == "number" then
+      old_by_id[item._goal_id] = item
+    end
+  end
+  local used = {}
+  local out = {}
+  for pos, raw in ipairs(incoming or {}) do
+    if type(raw) ~= "table" then
+      raw = {}
+    end
+    local item = {
+      content = raw.content,
+      status = raw.status,
+      priority = raw.priority,
+      evidence = raw.evidence,
+    }
+    local id = nil
+    local carried = tonumber(raw._goal_id)
+    if carried ~= nil and old_by_id[carried] ~= nil and not used[carried] then
+      id = carried
+    end
+    if id == nil and type(item.content) == "string" then
+      for _, prev in ipairs(old) do
+        if type(prev._goal_id) == "number" and not used[prev._goal_id] and prev.content == item.content then
+          id = prev._goal_id
+          break
+        end
+      end
+    end
+    if id == nil then
+      local prev = old[pos]
+      if type(prev) == "table" and type(prev._goal_id) == "number" and not used[prev._goal_id]
+        and prev.priority == item.priority and prev.status == item.status then
+        id = prev._goal_id
+      end
+    end
+    if id == nil then
+      st.next_todo_id = (st.next_todo_id or 1)
+      id = st.next_todo_id
+      st.next_todo_id = id + 1
+    end
+    used[id] = true
+    item._goal_id = id
+    out[#out + 1] = item
+  end
+  -- Legacy migration: content-keyed proof attaches to the first matching
+  -- id that has none yet, then the legacy entry is dropped for good.
+  if type(st.evidence_map) == "table" then
+    st.evidence_by_id = st.evidence_by_id or {}
+    for content, proof in pairs(st.evidence_map) do
+      local placed = false
+      for _, item in ipairs(out) do
+        if item.content == content and st.evidence_by_id[item._goal_id] == nil then
+          st.evidence_by_id[item._goal_id] = proof
+          placed = true
+          break
+        end
+      end
+      if placed then
+        st.evidence_map[content] = nil
+      end
+    end
+    -- Entries with no matching todo stay as orphans in the legacy map.
+    if next(st.evidence_map) == nil then
+      st.evidence_map = nil
+    end
+  end
+  return out
 end
 
 -- Feed one finished tool call. `tool`/`input`/`is_error` mirror the host
@@ -298,7 +418,7 @@ function M.on_tool(st, tool, input, is_error, ran)
   end
   st.seq = st.seq + 1
   if tool == "todo_write" then
-    st.todos = (input and input.todos) or {}
+    st.todos = M.refresh_todos(st, (input and input.todos) or {})
   elseif tool == "bash" then
     local command = input and input.command or ""
     st._last_bash = { command = command, seq = st.seq }
@@ -406,23 +526,13 @@ function M.open_todos(st)
   return open
 end
 
--- Proof for a todo lives ONLY in the plugin state (evidence_map, keyed by
--- exact todo content). The core todo_write schema carries no evidence
--- field on installed binaries (additionalProperties=false filters it),
--- and inline markers in `content` pollute titles;
--- the map is attached via goal_update and persisted with the goal.
-function M.attach_evidence(st, content, proof)
-  if type(content) ~= "string" or content == "" then
-    return false, "content is required"
-  end
-  if type(proof) ~= "string" or proof:match("%S") == nil then
-    return false, "evidence must be non-empty proof text"
-  end
-  st.evidence_map = st.evidence_map or {}
-  st.evidence_map[content] = proof
-  return true, nil
-end
-
+-- Proof for a todo lives ONLY in plugin state, keyed by the item's stable
+-- internal id (evidence_by_id). The core todo_write schema carries no
+-- evidence field on installed binaries (additionalProperties=false
+-- filters it), and inline markers pollute titles.
+-- Renames keep their proof through refresh_todos matching; identical
+-- contents are told apart by occurrence (1-based position among items
+-- sharing that content).
 function M.todo_evidence(st, item)
   if type(st) ~= "table" or type(item) ~= "table" then
     return nil
@@ -431,6 +541,14 @@ function M.todo_evidence(st, item)
   if type(ev) == "string" and ev:match("%S") then
     return ev
   end
+  local by_id = st.evidence_by_id
+  if type(by_id) == "table" and type(item._goal_id) == "number" then
+    local proof = by_id[item._goal_id]
+    if type(proof) == "string" and proof:match("%S") then
+      return proof
+    end
+  end
+  -- Legacy map entry not yet migrated (no refresh since restore).
   local map = st.evidence_map
   if type(map) == "table" and type(item.content) == "string" then
     local proof = map[item.content]
@@ -441,9 +559,50 @@ function M.todo_evidence(st, item)
   return nil
 end
 
--- A completed todo without proof in the map does not prove its work
--- (adopted from g4bwy/maki-goal task contracts): when
--- cfg.require_evidence is set, a closed item must have map proof.
+-- Resolve the target item for an attach: exact content, occurrence-th
+-- among items sharing it (default 1). Returns the item, its occurrence
+-- count text for messages, or nil plus a reason naming the ambiguity.
+function M.resolve_todo(st, content, occurrence)
+  if type(content) ~= "string" or content == "" then
+    return nil, nil, "content is required"
+  end
+  occurrence = tonumber(occurrence) or 1
+  if occurrence ~= math.floor(occurrence) or occurrence < 1 then
+    return nil, nil, "occurrence must be a positive integer (1 = first match)"
+  end
+  local matches = {}
+  for _, item in ipairs(st.todos or {}) do
+    if item.content == content then
+      matches[#matches + 1] = item
+    end
+  end
+  if #matches == 0 then
+    return nil, "0", "no todo with content: " .. content
+  end
+  if occurrence > #matches then
+    return nil, tostring(#matches),
+      "occurrence " .. occurrence .. " out of range: only " .. #matches .. " todo(s) named \"" .. content .. "\""
+  end
+  return matches[occurrence], tostring(#matches), nil
+end
+
+function M.attach_evidence(st, content, proof, occurrence)
+  if type(proof) ~= "string" or proof:match("%S") == nil then
+    return false, "evidence must be non-empty proof text"
+  end
+  local item, _count, err = M.resolve_todo(st, content, occurrence)
+  if not item then
+    return false, err
+  end
+  st.evidence_by_id = st.evidence_by_id or {}
+  st.evidence_by_id[item._goal_id] = proof
+  return true, nil
+end
+
+-- A completed todo without proof does not prove its work (adopted from
+-- g4bwy/maki-goal task contracts): when cfg.require_evidence is set, a
+-- closed item must have proof by id (or a direct field when a build
+-- exposes one).
 function M.unevidenced_todos(st)
   local out = {}
   for _, item in ipairs(st.todos or {}) do
@@ -454,18 +613,30 @@ function M.unevidenced_todos(st)
   return out
 end
 
--- Map entries whose content matches no current todo (renamed/removed
--- items). Reported by goal_get so orphaned proof is visible, not silent.
+-- Proof entries whose id matches no current todo (item removed), plus
+-- unmigrated legacy contents. Reported by goal_get so orphaned proof is
+-- visible, not silent. Renames do NOT orphan: their id carries over.
 function M.orphan_evidence(st)
   local present = {}
   for _, item in ipairs(st.todos or {}) do
-    if type(item.content) == "string" then
-      present[item.content] = true
+    if type(item._goal_id) == "number" then
+      present[item._goal_id] = true
     end
   end
   local out = {}
+  local by_content = {}
+  for _, item in ipairs(st.todos or {}) do
+    if type(item.content) == "string" then
+      by_content[item.content] = true
+    end
+  end
+  for id in pairs(st.evidence_by_id or {}) do
+    if not present[id] then
+      out[#out + 1] = "id " .. tostring(id)
+    end
+  end
   for content in pairs(st.evidence_map or {}) do
-    if not present[content] then
+    if not by_content[content] then
       out[#out + 1] = content
     end
   end

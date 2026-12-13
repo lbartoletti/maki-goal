@@ -37,7 +37,7 @@ dispatched there):
 |---|---|
 | `goal_set { objective, max_continuations? }` | Start pursuing an objective in this session. |
 | `goal_get {}` | Status, open/evidenceless todos, exact unmet gates. |
-| `goal_update { action: pause|resume|clear|evidence, content?, evidence? }` | Lifecycle control + proof attachment. Completion is never declared by the model — the gates clear the goal on `TurnEnd`. |
+| `goal_update { action: pause|resume|clear|evidence, content?, occurrence?, evidence? }` | Lifecycle control + proof attachment (occurrence disambiguates identical contents). Completion is never declared by the model — the gates clear the goal on `TurnEnd`. |
 
 ## Gates (all must pass)
 
@@ -45,11 +45,13 @@ dispatched there):
 - **Evidence (optional).** With `require_evidence`, every *completed*
   todo must carry proof in the plugin's own state: attach it with
   `goal_update {action="evidence", content=<exact todo content>,
-  evidence=<proof>}` when you close the item. Proof is keyed by todo
-  content in `goal.json` — never in the todo text (the core `todo_write`
-  schema has no evidence field on installed binaries, and inline markers
-  pollute titles; both were retired). A direct `evidence` field still
-  counts when a build exposes it. Adopted from
+  evidence=<proof>, occurrence=N}` when you close the item. Proof is
+  keyed by a stable internal todo id in `goal.json` — never in the todo
+  text (the core `todo_write` schema has no evidence field on installed
+  binaries). Renaming a todo keeps its proof (identity follows position/
+  priority/status); two items sharing one content are told apart with
+  `occurrence` (1-based among same-content items, default 1). A direct
+  `evidence` field still counts when a build exposes it. Adopted from
   `g4bwy/maki-goal` task contracts.
 - **Gate command fresh (optional).** `gate_command` must have run green
   **after the last edit**. Matching is segment-based and quote-aware:
@@ -96,12 +98,14 @@ abandon phrases, state restore) is pure Lua (`goal_core.lua`) covered by
 ## Known limits
 
 - **`require_evidence` needs the model to attach proof via `goal_update`.**
-  Proof lives only in plugin state (`evidence_map` in `goal.json`),
-  keyed by exact todo content — renaming a todo orphans its proof
-  (`goal_get` lists orphans). The map is consumed when the goal is
-  achieved: on success the plugin erases its state file (by design — an
-  achieved goal leaves no residue). The plugin default stays `false`;
-  enable it only once your workflow attaches proof at close time.
+  Proof lives only in plugin state (`evidence_by_id` in `goal.json`):
+  renames carry their proof over through identity matching, identical
+  contents are disambiguated with `occurrence`, and only a removed todo
+  orphans its proof (`goal_get` lists orphans). Proof is consumed when
+  the goal is achieved: on success the plugin erases its state file (by
+  design — an achieved goal leaves no residue). The plugin default
+  stays `false`; enable it only once your workflow attaches proof at
+  close time.
 - **No slash entry point in headless.** Use the `goal_set`/`goal_get`/
   `goal_update` tools there; `/goal` remains the TUI surface over the
   same state.
