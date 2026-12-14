@@ -1,3 +1,4 @@
+package.path = "lua/?.lua;tests/?.lua;" .. package.path
 local Core = require("goal_core")
 local th = require("maki.test_helpers")
 
@@ -139,11 +140,213 @@ case("a cancelled tool call moves no clock", function()
   eq(#Core.evaluate(st, cfg()), 0)
 end)
 
-case("no gate command configured means no gate at all", function()
+case("no proof of work means the goal cannot pass with no gate configured", function()
+  -- Updated behaviour (G1): an empty todo list, or completed todos carrying
+  -- no proof, with no gate command and no review, is an unverified goal —
+  -- the gates must not pass at the first TurnEnd on the model's say-so.
   local st = Core.new_state("ship it")
   Core.on_tool(st, "edit", { path = "a.py" }, false, true)
+  eq(#Core.evaluate(st, cfg({ gate_command = "" })), 1)
+  has(Core.evaluate(st, cfg({ gate_command = "" }))[1], "no_evidence_of_work")
+  eq(#Core.evaluate(st, { require_review = false }), 1)
+  -- Completed todos without proof do not count as proof of work either.
+  Core.on_tool(st, "todo_write", { todos = { { content = "a", status = "completed" } } }, false, true)
+  local bare = Core.evaluate(st, cfg({ gate_command = "" }))
+  eq(#bare, 1)
+  has(bare[1], "no_evidence_of_work")
+  -- Proof attached to a completed todo does count.
+  eq(Core.attach_evidence(st, "a", "cargo test: 42 passed"), true)
   eq(#Core.evaluate(st, cfg({ gate_command = "" })), 0)
   eq(#Core.evaluate(st, { require_review = false }), 0)
+end)
+
+case("a fresh gate run with no todos and no review still passes (G1)", function()
+  -- The gate command is the proof-of-work when configured; requiring
+  -- todos on top of it would double-count (see the ready() cases).
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  Core.on_tool(st, "edit", { path = "a.py" }, false, true)
+  Core.on_tool(st, "bash", { command = GATE }, false, true)
+  eq(#Core.evaluate(st, cfg()), 0)
+  -- But with no gate configured, that same state has no proof at all.
+  local bare = Core.evaluate(st, cfg({ gate_command = "" }))
+  eq(#bare, 1)
+  has(bare[1], "no_evidence_of_work")
+end)
+
+case("proof attached to a still-open todo does not prove the work (G3)", function()
+  local st = Core.new_state("ship it")
+  Core.on_tool(st, "todo_write", { todos = { { content = "a", status = "in_progress" } } }, false, true)
+  eq(Core.attach_evidence(st, "a", "partial proof"), false)
+  Core.on_tool(st, "todo_write", { todos = { { content = "a", status = "completed" } } }, false, true)
+  eq(Core.attach_evidence(st, "a", "partial proof"), true)
+  eq(#Core.evaluate(st, cfg({ gate_command = "" })), 0)
+end)
+
+case("objective changed after the state was built blocks evaluation (G2)", function()
+  local st = ready()
+  -- cfg() in the plugin passes the configured objective; a state built for a
+  -- different objective must not evaluate clean (the dead gate revives).
+  eq(#Core.evaluate(st, cfg({ objective = "ship it" })), 0)
+  local reasons = Core.evaluate(st, cfg({ objective = "something else" }))
+  eq(#reasons, 1)
+  eq(reasons[1], "objective_changed")
+end)
+
+case("a gate run masked by a following command does not count (G5)", function()
+  eq(Core.is_gate_run("just test || true", GATE), false)
+  eq(Core.is_gate_run("just test | tee out.log", GATE), false)
+  eq(Core.is_gate_run("just test; true", GATE), false)
+  eq(Core.is_gate_run("just test > /dev/null; exit 0", GATE), false)
+  eq(Core.is_gate_run("just test --list", GATE), false)
+  -- A trailing comment after a real run is harmless: the run happened.
+  eq(Core.is_gate_run("just test # listing only", GATE), true)
+  eq(Core.is_gate_run("just test # --list", GATE), true)
+  eq(Core.is_gate_run("# just test", GATE), false)
+  eq(Core.is_gate_run("echo hi # just test", GATE), false)
+  -- A masked run chained before a clean run still counts via the clean one.
+  eq(Core.is_gate_run("just test || true; just test", GATE), true)
+  eq(Core.is_gate_run("just test | tee out.log && just test", GATE), true)
+end)
+
+case("gate wrappers and subshells are unwrapped, not rejected (G5)", function()
+  eq(Core.is_gate_run("time just test", GATE), true)
+  eq(Core.is_gate_run("(just test)", GATE), true)
+  eq(Core.is_gate_run("timeout -s KILL 5 just test", GATE), true)
+  eq(Core.is_gate_run("timeout -k 5 10 just test", GATE), true)
+  eq(Core.is_gate_run("sh -c 'just test'", GATE), true)
+  eq(Core.is_gate_run('sh -c "just test"', GATE), true)
+  eq(Core.is_gate_run(" just test ", GATE), true)
+  eq(Core.is_gate_run("nice -n 10 just test", GATE), true)
+end)
+
+case("a bash edit stales a green gate run (G6)", function()
+  local st = ready()
+  Core.on_tool(st, "bash", { command = "sed -i 's/a/b/' x.py" }, false, true)
+  local reasons = Core.evaluate(st, cfg())
+  eq(#reasons, 1)
+  has(reasons[1], "gate_before_last_edit")
+  local st2 = ready()
+  Core.on_tool(st2, "bash", { command = "cat > x.py <<'EOF'\nbody\nEOF" }, false, true)
+  has(Core.evaluate(st2, cfg())[1], "gate_before_last_edit")
+  -- A redirect that only writes a log does not stale the gate.
+  local st3 = ready()
+  Core.on_tool(st3, "bash", { command = "git diff > /tmp/d.log" }, false, true)
+  eq(#Core.evaluate(st3, cfg()), 0)
+  -- A sub-agent's own edit tools are invisible on the main session; the
+  -- plugin surfaces them via the "task" clock (see plugin/goal.lua).
+  local st4 = ready()
+  Core.on_tool(st4, "task", { prompt = "fix the bug in x.py and run the tests" }, false, true)
+  eq(Core.complete_review(st4, true), false)
+  has(Core.evaluate(st4, cfg())[1], "gate_before_last_edit")
+end)
+
+case("review demand needs word-bounded GO, not a substring (G7)", function()
+  local good = "Good grief, this algorithm is thorough. Classify P0/P1 with evidence per file and report overall."
+  local algo = "Algorithm walkthrough of the new parser. Classify findings P0..P3, verdict with evidence per file."
+  local st = ready()
+  Core.on_tool(st, "task", { prompt = good }, false, true)
+  eq(st._pending_review.substantive, false)
+  Core.on_tool(st, "task", { prompt = algo }, false, true)
+  eq(st._pending_review.substantive, false)
+  local prompt = "Independent review. Give a GO or NO-GO verdict, classify P0/P1 with evidence per file."
+  Core.on_tool(st, "task", { prompt = prompt }, false, true)
+  eq(st._pending_review.substantive, true)
+end)
+
+case("a copied NO-GO mention does not confirm review (G7)", function()
+  eq(Core.review_verdict("Verdict: GO. (A Verdict: NO-GO would have blocked.)"), false,
+    "last mention wins even in a parenthetical")
+  eq(Core.review_verdict("Summary of the prompt: it asked for Verdict: GO or Verdict: NO-GO. Verdict: GO"), true)
+  eq(Core.review_verdict("Verdict: NO-GO — P0 crash"), false)
+  eq(Core.review_verdict("Prompt demanded Verdict: GO. My verdict: NO-GO"), false)
+  eq(Core.review_verdict("GO"), true)
+  eq(Core.review_verdict("algorithm output, no decision"), nil)
+end)
+
+case("abandon detection folds accents and stops over-flagging (G8)", function()
+  eq(Core.has_abandon_phrase("Le menu reste À vérifier en session console."), "reste à vérifier")
+  eq(Core.has_abandon_phrase("Let me know if you want more"), "let me know if")
+  eq(Core.has_abandon_phrase("Next steps:"), "next steps:")
+  -- A phrase mid-sentence, negated or hypothetical, is not a deferral.
+  eq(Core.has_abandon_phrase("Stopping here would be wrong: the real blocker is below."), nil)
+  eq(Core.has_abandon_phrase("We tested stopping here, see the log."), nil)
+end)
+
+case("renaming and closing a todo in one write keeps its proof (G9)", function()
+  local st = Core.new_state("ship it")
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "old name", status = "in_progress", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
+  -- Close first so proof can attach (G3), then rename+close in one write.
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "old name", status = "completed", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
+  eq(Core.attach_evidence(st, "old name", "partial proof 50%"), true)
+  local id_before = st.todos[1]._goal_id
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "new name", status = "completed", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
+  eq(st.todos[1]._goal_id, id_before)
+  eq(Core.todo_evidence(st, st.todos[1]), "partial proof 50%")
+end)
+
+case("continuation budgets are normalised positive integers (G13)", function()
+  eq(Core.new_state("x", 0).max_continuations, 10)
+  eq(Core.new_state("x", -3).max_continuations, 10)
+  eq(Core.new_state("x", 2.7).max_continuations, 2)
+  eq(Core.normalize_budget(0), 10)
+  eq(Core.normalize_budget(nil), 10)
+  eq(Core.normalize_budget("5"), 5)
+end)
+
+case("a second goal_set that changes the objective is rejected, budget intact (G4)", function()
+  local st = Core.new_state("ship it", 10)
+  st.continuations = 7
+  local ok, why = Core.restart_state(st, "ship it", 3)
+  eq(ok, true)
+  eq(why, nil)
+  eq(st.continuations, 7, "budget must not reset under the same objective")
+  eq(st.max_continuations, 13, "budget grows by the requested amount, never shrinks")
+  local denied, reason = Core.restart_state(st, "different objective", 3)
+  eq(denied, false)
+  has(reason, "clear")
+  eq(st.objective, "ship it")
+end)
+
+case("changing gate_command mid-goal resets its freshness clocks (G10)", function()
+  local st = ready()
+  Core.sync_gate_command(st, GATE)
+  eq(#Core.evaluate(st, cfg()), 0)
+  Core.sync_gate_command(st, "just lint")
+  eq(st.last_gate_ok_seq, nil)
+  local reasons = Core.evaluate(st, cfg({ gate_command = "just lint" }))
+  has(table.concat(reasons, "; "), "gate_never_ran")
+  -- Re-syncing the same command is a no-op.
+  Core.on_tool(st, "bash", { command = "just lint" }, false, true)
+  local gate_seq = st.last_gate_ok_seq
+  Core.sync_gate_command(st, "just lint")
+  eq(st.last_gate_ok_seq, gate_seq)
+end)
+
+case("last_text is persisted and cleared by a continuation (G8/G11)", function()
+  local st = ready()
+  st.last_text = "Done. Happy to continue whenever."
+  local back = Core.restore(Core.serialize(st))
+  eq(back.last_text, "Done. Happy to continue whenever.")
+  Core.clear_last_text(st)
+  eq(st.last_text, nil)
+  eq(#Core.evaluate(st, cfg()), 0)
+end)
+
+case("restore accepts a blocked goal so it can be resumed, not lost (G11)", function()
+  local st = Core.new_state("ship it")
+  st.status = "blocked"
+  local back = Core.restore(Core.serialize(st))
+  eq(back.status, "blocked")
 end)
 
 case("abandon wording in the final text blocks completion", function()
@@ -177,7 +380,10 @@ case("an errored call or a prompt without verdict demand does not review", funct
   eq(Core.complete_review(st, true), false)
   Core.on_tool(st, "task", { prompt = "look at this code and tell me what you think overall ok" }, false, true)
   eq(Core.complete_review(st, true), false)
-  eq(Core.evaluate(st, cfg({ require_review = true }))[1], "review_missing")
+  -- The non-review sub-agent work also stales the gate (G6), but the
+  -- review gate still reports missing.
+  local reasons = Core.evaluate(st, cfg({ require_review = true }))
+  has(table.concat(reasons, "; "), "review_missing")
 end)
 
 case("a saved goal restores its clocks and rejects junk", function()
@@ -201,6 +407,14 @@ case("continuation message carries objective, reasons and budget", function()
   has(msg, "todo_open: x")
   has(msg, "2/10")
   has(msg, "Do not stop")
+end)
+
+case("evidence never counts as proof of work when no todo exists (G1)", function()
+  -- `ready()`-style states with no completed todo and no gate fail closed:
+  -- an attached orphan proof is not proof of work.
+  local st = Core.new_state("ship it")
+  st.evidence_by_id = { [1] = "orphan proof" }
+  eq(#Core.evaluate(st, cfg({ gate_command = "" })), 1)
 end)
 
 case("completed todo without evidence blocks only when required", function()
@@ -324,21 +538,23 @@ case("renaming a todo keeps its proof (identity, not content)", function()
     { content = "old name", status = "in_progress", priority = "high" },
     { content = "sibling", status = "pending", priority = "low" },
   } }, false, true)
+  -- Proof only attaches to a completed todo (G3): close it first, then
+  -- rename in place and keep the proof.
+  Core.on_tool(st, "todo_write", { todos = {
+    { content = "old name", status = "completed", priority = "high" },
+    { content = "sibling", status = "pending", priority = "low" },
+  } }, false, true)
   eq(Core.attach_evidence(st, "old name", "partial proof 50%"), true)
   local id_before = st.todos[1]._goal_id
   -- Rename in place: same position, priority and status, new content.
   Core.on_tool(st, "todo_write", { todos = {
-    { content = "new name", status = "in_progress", priority = "high" },
+    { content = "new name", status = "completed", priority = "high" },
     { content = "sibling", status = "pending", priority = "low" },
   } }, false, true)
   eq(st.todos[1]._goal_id, id_before)
   eq(Core.todo_evidence(st, st.todos[1]), "partial proof 50%")
   eq(#Core.orphan_evidence(st), 0)
-  -- Closing it later still sees the carried proof.
-  Core.on_tool(st, "todo_write", { todos = {
-    { content = "new name", status = "completed", priority = "high" },
-    { content = "sibling", status = "pending", priority = "low" },
-  } }, false, true)
+  -- The proof followed the rename and the close.
   eq(Core.todo_evidence(st, st.todos[1]), "partial proof 50%")
 end)
 

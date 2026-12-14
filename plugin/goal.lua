@@ -32,15 +32,16 @@ local opts = maki.api.register_options({
   },
   require_evidence = {
     default = false,
-    desc = "Require every completed todo to carry an `evidence` field (adopted from g4bwy/maki-goal contracts). A closed todo without evidence stays a blocker.",
+    desc = "Require every completed todo to carry proof attached via goal_update action=evidence (adopted from g4bwy/maki-goal contracts). A closed todo without proof stays a blocker.",
   },
 })
 
 local goals = {}
 
 -- Persisted under the session data dir (state/sessions/data/<session>/goal/).
--- A goal is saved on every mutation that matters and removed when it ends
--- achieved, exhausted, or cleared.
+-- A goal is saved on every mutation that matters; its state file is
+-- removed when it ends achieved or explicitly cleared by the user. An
+-- exhausted goal stays on disk as blocked so it can be resumed.
 local function state_path(sid)
   local dir, err = maki.session.data_dir({ session = sid })
   if not dir then
@@ -97,7 +98,7 @@ local function load(sid)
   -- A restored goal never auto-continues: it comes back paused, whatever
   -- status it was saved with, until /goal resume.
   st.status = "paused"
-  st._gate_command = opts.gate_command
+  Core.sync_gate_command(st, opts.gate_command)
   return st
 end
 
@@ -135,24 +136,47 @@ local function hint(sid)
   })
 end
 
-local function cfg()
+-- Gate configuration for evaluate(). `objective` is per-goal: passing the
+-- goal's own objective makes the objective_changed check live (G2) — a
+-- state whose objective drifted from what was asked must not pass.
+local function cfg_for(st)
   return {
+    objective = st and st.objective or nil,
     gate_command = opts.gate_command,
     require_review = opts.require_review,
     require_evidence = opts.require_evidence,
   }
 end
 
+-- Transcript-visible record for a terminal transition (G11): a flash
+-- disappears; a session message stays in the transcript and can be
+-- resumed from. Best-effort — the persisted state is the source of truth.
+local function report_in_transcript(sid, text)
+  local ok, err = pcall(maki.session.notify, text, { session = sid, wake = false, display = "goal" })
+  if not ok then
+    maki.log.warn("goal: cannot record in transcript: " .. tostring(err))
+  end
+end
+
 local function finish(sid, st, reasons)
+  -- Budget exhausted: keep the state (blocked) so /goal resume or a
+  -- second goal_set with the same objective can continue it (G4/G11).
+  -- Nothing is erased here; only an achieved or explicitly cleared goal
+  -- removes its state file.
   st.status = "blocked"
-  goals[sid] = nil
-  erase(sid)
+  save(sid)
   hint(sid)
-  maki.ui.flash("Goal stopped after " .. st.continuations .. " continuations. Unmet: " .. table.concat(reasons, "; "))
+  local text = "Goal stopped after " .. st.continuations .. " continuations. Unmet gates: "
+    .. table.concat(reasons, "; ")
+    .. "\nObjective: " .. tostring(st.objective)
+  maki.ui.flash(text)
+  report_in_transcript(sid, "Goal blocked (budget exhausted).\n" .. text
+    .. "\nResume with /goal resume (or goal_update action=resume) after addressing the unmet gates.")
 end
 
 local function continue_goal(sid, st, reasons)
   st.continuations = st.continuations + 1
+  Core.clear_last_text(st)
   save(sid)
   hint(sid)
   local message = Core.continuation_message(st.objective, reasons, st.continuations, st.max_continuations)
@@ -227,12 +251,14 @@ maki.api.create_autocmd({ "TurnEnd", "TurnError" }, {
     if st.status ~= "active" then
       return
     end
-    local reasons = Core.evaluate(st, cfg())
+    local reasons = Core.evaluate(st, cfg_for(st))
     if #reasons == 0 then
+      local achieved = "Goal achieved: " .. st.objective
       goals[sid] = nil
       erase(sid)
       hint(sid)
-      maki.ui.flash("Goal achieved: " .. st.objective)
+      maki.ui.flash(achieved)
+      report_in_transcript(sid, achieved)
       return
     end
     if st.continuations >= st.max_continuations then
@@ -307,13 +333,13 @@ maki.api.register_command({
         return
       end
       goals[sid] = st
-      st._gate_command = opts.gate_command
+      Core.sync_gate_command(st, opts.gate_command)
       st.status = "active"
       save(sid)
       hint(sid)
       maki.ui.flash("Goal resumed. " .. Core.status_line(st))
       maki.session.notify(
-        Core.continuation_message(st.objective, Core.evaluate(st, cfg()), st.continuations, st.max_continuations),
+        Core.continuation_message(st.objective, Core.evaluate(st, cfg_for(st)), st.continuations, st.max_continuations),
         { session = sid, wake = true, display = "goal: resumed" }
       )
       return
@@ -329,8 +355,29 @@ maki.api.register_command({
       maki.ui.flash(Core.status_line(goal_of(sid)))
       return
     end
+    -- Starting over an existing goal (G4): same objective re-arms it
+    -- (budget topped up, todos/proofs kept); a different objective is
+    -- refused until the user clears explicitly.
+    local existing = goal_of(sid)
+    if existing then
+      local ok, why = Core.restart_state(existing, args, opts.max_continuations)
+      if not ok then
+        maki.ui.flash("Goal: " .. tostring(why))
+        return
+      end
+      goals[sid] = existing
+      Core.sync_gate_command(existing, opts.gate_command)
+      save(sid)
+      hint(sid)
+      maki.ui.flash("Goal re-armed. " .. Core.status_line(existing))
+      maki.session.notify(
+        Core.continuation_message(existing.objective, Core.evaluate(existing, cfg_for(existing)), existing.continuations, existing.max_continuations),
+        { session = sid, wake = true, display = "goal: resumed" }
+      )
+      return
+    end
     local st = Core.new_state(args, opts.max_continuations)
-    st._gate_command = opts.gate_command
+    Core.sync_gate_command(st, opts.gate_command)
     goals[sid] = st
     save(sid)
     hint(sid)
@@ -361,7 +408,7 @@ local function goal_report(st)
   if not st then
     return "no active goal in this session"
   end
-  local reasons = Core.evaluate(st, cfg())
+  local reasons = Core.evaluate(st, cfg_for(st))
   local lines = {
     "status: " .. tostring(st.status),
     "objective: " .. tostring(st.objective),
@@ -408,8 +455,23 @@ Use this to take ownership of a multi-turn objective, especially in headless run
     if objective == "" then
       return { llm_output = "error: objective is required", is_error = true }
     end
+    -- A second goal_set must not reset spent continuations or discard
+    -- proof (G4): same objective re-arms via restart_state (budget tops
+    -- up), a different objective is refused until the user clears.
+    local existing = goal_of(sid)
+    if existing then
+      local ok, why = Core.restart_state(existing, objective, tonumber(input.max_continuations) or opts.max_continuations)
+      if not ok then
+        return { llm_output = "error: " .. tostring(why), is_error = true }
+      end
+      goals[sid] = existing
+      Core.sync_gate_command(existing, opts.gate_command)
+      save(sid)
+      hint(sid)
+      return { llm_output = "goal re-armed\n" .. goal_report(existing) }
+    end
     local st = Core.new_state(objective, tonumber(input.max_continuations) or opts.max_continuations)
-    st._gate_command = opts.gate_command
+    Core.sync_gate_command(st, opts.gate_command)
     goals[sid] = st
     save(sid)
     hint(sid)
@@ -432,6 +494,9 @@ maki.api.register_tool({
     local st = goal_of(sid)
     if st then
       goals[sid] = st
+      -- Reading the state also refreshes the gate clocks when the
+      -- configured command changed (G10: the option is editable live).
+      Core.sync_gate_command(st, opts.gate_command)
     end
     return { llm_output = goal_report(st) }
   end,
@@ -442,14 +507,14 @@ maki.api.register_tool({
   plugin = "goal",
   kind = "execute",
   permission = "session_write",
-  description = [[Manage the current goal lifecycle: pause, resume, clear, or attach proof to a completed todo. Completion is never yours to declare — when every gate passes the plugin clears the goal itself on TurnEnd. Use pause to stop continuations, resume to re-arm, clear to drop the goal and its persisted state. To prove a finished todo, call action="evidence" with its exact content and the proof (command output, file, measured figure): proof lives in goal state keyed by content, never in the todo text.]],
+  description = [[Manage the current goal lifecycle: pause, resume, or attach proof to a completed todo. Completion is never yours to declare — when every gate passes the plugin clears the goal itself on TurnEnd. To prove a finished todo, call action="evidence" with its exact content and the proof (command output, file, measured figure): proof lives in goal state keyed by stable todo id, never in the todo text. Only a completed todo can carry proof. Clearing a goal is a user action (/goal clear); there is deliberately no agent-side clear, so the model cannot drop an unmet goal.]],
   schema = {
     type = "object",
     properties = {
       action = {
         type = "string",
-        enum = { "pause", "resume", "clear", "evidence" },
-        description = "Lifecycle action, or \"evidence\" to attach proof. Required.",
+        enum = { "pause", "resume", "evidence" },
+        description = "Lifecycle action, or \"evidence\" to attach proof. Required. There is no agent-side clear.",
       },
       content = {
         type = "string",
@@ -472,18 +537,15 @@ maki.api.register_tool({
       return { llm_output = "error: " .. serr, is_error = true }
     end
     local action = input.action
-    if action == "clear" then
-      goals[sid] = nil
-      erase(sid)
-      hint(sid)
-      return { llm_output = "goal cleared" }
-    end
+    -- No agent-side clear (G3): dropping the goal is the user's call
+    -- (/goal clear). The model must not be able to make an unmet goal
+    -- disappear by clearing it.
     local st = goal_of(sid)
     if not st then
       return { llm_output = "error: no active goal to " .. tostring(action) .. " in this session", is_error = true }
     end
     goals[sid] = st
-    st._gate_command = opts.gate_command
+    Core.sync_gate_command(st, opts.gate_command)
     if action == "evidence" then
       local attached, aerr = Core.attach_evidence(st, input.content, input.evidence, input.occurrence)
       if not attached then

@@ -6,6 +6,7 @@ check:
 
 test:
     lua tests/spec.lua
+    lua tests/plugin_spec.lua
 
 lint:
     luac -p plugin/*.lua lua/*.lua
