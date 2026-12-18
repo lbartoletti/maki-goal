@@ -100,6 +100,7 @@ dispatched there):
 | `gate_command` | *(unset)* | Command that proves the work, e.g. `just test`. Empty disables the gate. |
 | `require_review` | false | Require a substantive GO/NO-GO review after the last edit. |
 | `require_evidence` | false | Require `evidence` on every completed todo. |
+| `max_stalled_continuations` | 2 | Stop as blocked after this many continuations in a row that left the same unmet gates and changed nothing they read (no edit, todo status, proof, green gate run or review). A turn that only reads files does not count as progress. `0` disables; `/goal resume` restarts the count. |
 
 ## Background receipts
 
@@ -143,6 +144,11 @@ lua tests/plugin_spec.lua # plugin wiring against tests/maki/stub.lua (host stub
   on disk as `blocked` (with a transcript-visible report) instead of
   vanishing behind a flash; `/goal resume` or a same-objective
   `goal_set` picks it up again.
+- **The objective text is never judged.** The gates read todos, proof,
+  the gate command and the review, not the words of the objective: a
+  criterion that only the objective states is checked by nobody. Write
+  each criterion as a todo whose proof is the command output, or set
+  `gate_command`.
 - **Review verdict needs host output.** `ToolDone` payloads do not
   reliably carry reviewer output text across host versions; when absent,
   the prompt-demand fallback applies and a NO-GO could pass.

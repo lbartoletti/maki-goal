@@ -30,6 +30,11 @@ local opts = maki.api.register_options({
     default = false,
     desc = "Require a substantive review (task verdict: GO/NO-GO with P0/P1 classes) after the last edit before the goal may finish.",
   },
+  max_stalled_continuations = {
+    default = Core.DEFAULT_MAX_STALLED,
+    min = 0,
+    desc = "Stop the goal as blocked after this many continuations in a row that changed nothing the gates read (no edit, todo, proof, gate or review run) and left the same unmet gates. 0 disables.",
+  },
   require_evidence = {
     default = false,
     desc = "Require every completed todo to carry proof attached via goal_update action=evidence (adopted from g4bwy/maki-goal contracts). A closed todo without proof stays a blocker.",
@@ -136,9 +141,11 @@ local function hint(sid)
   })
 end
 
--- Gate configuration for evaluate(). `objective` is per-goal: passing the
--- goal's own objective makes the objective_changed check live (G2) — a
--- state whose objective drifted from what was asked must not pass.
+-- Gate configuration for evaluate(). Passing the goal's own objective makes
+-- evaluate()'s objective_changed check compare the state with itself, so it
+-- never fires from here: drift is prevented upstream, by restart_state
+-- refusing a different objective (G4). The objective text itself is never
+-- judged (G2): only todos, proof, the gate command and the review are.
 local function cfg_for(st)
   return {
     objective = st and st.objective or nil,
@@ -158,11 +165,11 @@ local function report_in_transcript(sid, text)
   end
 end
 
-local function finish(sid, st, reasons)
-  -- Budget exhausted: keep the state (blocked) so /goal resume or a
-  -- second goal_set with the same objective can continue it (G4/G11).
-  -- Nothing is erased here; only an achieved or explicitly cleared goal
-  -- removes its state file.
+local function finish(sid, st, reasons, why)
+  -- Budget exhausted or stalled: keep the state (blocked) so /goal resume
+  -- or a second goal_set with the same objective can continue it
+  -- (G4/G11). Nothing is erased here; only an achieved or explicitly
+  -- cleared goal removes its state file.
   st.status = "blocked"
   save(sid)
   hint(sid)
@@ -170,7 +177,7 @@ local function finish(sid, st, reasons)
     .. table.concat(reasons, "; ")
     .. "\nObjective: " .. tostring(st.objective)
   maki.ui.flash(text)
-  report_in_transcript(sid, "Goal blocked (budget exhausted).\n" .. text
+  report_in_transcript(sid, "Goal blocked (" .. (why or "budget exhausted") .. ").\n" .. text
     .. "\nResume with /goal resume (or goal_update action=resume) after addressing the unmet gates.")
 end
 
@@ -261,6 +268,10 @@ maki.api.create_autocmd({ "TurnEnd", "TurnError" }, {
       report_in_transcript(sid, achieved)
       return
     end
+    if Core.note_stall(st, reasons, opts.max_stalled_continuations) then
+      finish(sid, st, reasons, "no progress in " .. tostring(st._stalled) .. " continuations in a row")
+      return
+    end
     if st.continuations >= st.max_continuations then
       finish(sid, st, reasons)
       return
@@ -335,6 +346,7 @@ maki.api.register_command({
       goals[sid] = st
       Core.sync_gate_command(st, opts.gate_command)
       st.status = "active"
+      Core.reset_stall(st)
       save(sid)
       hint(sid)
       maki.ui.flash("Goal resumed. " .. Core.status_line(st))
@@ -566,6 +578,7 @@ maki.api.register_tool({
     end
     if action == "resume" then
       st.status = "active"
+      Core.reset_stall(st)
       save(sid)
       hint(sid)
       return { llm_output = "goal resumed\n" .. goal_report(st) }

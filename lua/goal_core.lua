@@ -947,7 +947,70 @@ function M.restart_state(st, objective, requested_budget)
   if st.status == "blocked" or st.status == "paused" then
     st.status = "active"
   end
+  M.reset_stall(st)
   return true, nil
+end
+
+-- Stall detection: a continuation that changed nothing the gates read
+-- (no edit, no todo status, no proof, no gate or review run) and left the
+-- same unmet reasons is the same step failing the same way. Spending the
+-- rest of the budget on it repeats its cost, so after `limit` such
+-- continuations in a row the goal stops as blocked. Reading files alone
+-- is not progress here: a turn that only reads leaves every key equal.
+M.DEFAULT_MAX_STALLED = 2
+
+function M.normalize_stall_limit(value)
+  local n = tonumber(value)
+  if n == nil or n ~= n then
+    return M.DEFAULT_MAX_STALLED
+  end
+  n = math.floor(n)
+  if n < 0 then
+    return M.DEFAULT_MAX_STALLED
+  end
+  return n
+end
+
+function M.progress_key(st, reasons)
+  local parts = {}
+  for _, reason in ipairs(reasons or {}) do
+    parts[#parts + 1] = "r:" .. tostring(reason)
+  end
+  table.sort(parts)
+  parts[#parts + 1] = "edit:" .. tostring(st.last_edit_seq)
+  parts[#parts + 1] = "gate:" .. tostring(st.last_gate_ok_seq)
+  parts[#parts + 1] = "review:" .. tostring(st.review_seq)
+  for _, item in ipairs(st.todos or {}) do
+    parts[#parts + 1] = "t:" .. tostring(item.content) .. "\0" .. tostring(item.status)
+  end
+  local proofs = {}
+  for id, text in pairs(st.evidence_by_id or {}) do
+    proofs[#proofs + 1] = "p:" .. tostring(id) .. "\0" .. tostring(text)
+  end
+  table.sort(proofs)
+  for _, p in ipairs(proofs) do
+    parts[#parts + 1] = p
+  end
+  return table.concat(parts, "\n")
+end
+
+-- Record one evaluation with unmet reasons. Returns true when the last
+-- `limit` continuations changed nothing (limit 0 disables the check).
+function M.note_stall(st, reasons, limit)
+  limit = M.normalize_stall_limit(limit)
+  local key = M.progress_key(st, reasons)
+  if st._progress_key == key then
+    st._stalled = (st._stalled or 0) + 1
+  else
+    st._stalled = 0
+  end
+  st._progress_key = key
+  return limit > 0 and st._stalled >= limit
+end
+
+function M.reset_stall(st)
+  st._progress_key = nil
+  st._stalled = 0
 end
 
 -- Drop the finishing-turn text once a continuation has consumed it, so a

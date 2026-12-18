@@ -606,4 +606,55 @@ case("default budget is ten continuations", function()
   eq(Core.new_state("x", 3).max_continuations, 3)
 end)
 
+case("two continuations that change nothing stall the goal", function()
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  local reasons = Core.evaluate(st, cfg())
+  eq(Core.note_stall(st, reasons, 2), false, "first evaluation")
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), false, "one unchanged continuation")
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), true, "two unchanged continuations")
+end)
+
+case("an edit, a todo change or a proof is progress and restarts the stall count", function()
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.on_tool(st, "edit", { path = "x.py" }, false, true)
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), false, "edit")
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.on_tool(st, "todo_write", { todos = { { content = "a", status = "in_progress" } } }, false, true)
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), false, "todo")
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.on_tool(st, "todo_write", { todos = { { content = "a", status = "completed" } } }, false, true)
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  eq(Core.attach_evidence(st, "a", "proof"), true)
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), false, "proof")
+end)
+
+case("a read-only turn is not progress", function()
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.on_tool(st, "read", { path = "x.py" }, false, true)
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.on_tool(st, "grep", { pattern = "x" }, false, true)
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), true)
+end)
+
+case("stall limit 0 disables the check, and re-arming restarts the count", function()
+  local st = Core.new_state("ship it")
+  st._gate_command = GATE
+  for _ = 1, 5 do
+    eq(Core.note_stall(st, Core.evaluate(st, cfg()), 0), false)
+  end
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  Core.note_stall(st, Core.evaluate(st, cfg()), 2)
+  eq(Core.restart_state(st, "ship it", 1), true)
+  eq(Core.note_stall(st, Core.evaluate(st, cfg()), 2), false)
+  eq(Core.normalize_stall_limit(nil), 2)
+  eq(Core.normalize_stall_limit(-1), 2)
+  eq(Core.normalize_stall_limit(0), 0)
+end)
+
 th.report()

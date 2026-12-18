@@ -134,6 +134,60 @@ case("budget exhaustion keeps a blocked, resumable goal (G11)", function()
   stub.reset()
 end)
 
+case("continuations that change nothing stop the goal before its budget", function()
+  stub.reset()
+  achieve_current()
+  stub.set_opts("gate_command", "just test")
+  call("goal_set", { objective = fresh_objective("stall"), max_continuations = 10 })
+  for _ = 1, 3 do
+    autocmds.TurnEnd({ data = { session_id = "s1", reason = "finished" } })
+  end
+  local report = call("goal_get", {})
+  has(report.llm_output, "status: blocked")
+  has(report.llm_output, "continuations: 2/10", "stopped on the stall, budget left")
+  local transcript = ""
+  for _, n in ipairs(stub.notifies()) do
+    transcript = transcript .. n.msg .. "\n"
+  end
+  has(transcript, "no progress in 2 continuations")
+  -- Resume restarts the count: one more unchanged turn does not stop it.
+  call("goal_update", { action = "resume" })
+  autocmds.TurnEnd({ data = { session_id = "s1", reason = "finished" } })
+  has(call("goal_get", {}).llm_output, "status: active")
+  stub.reset()
+end)
+
+case("an edit between turns keeps the goal running", function()
+  stub.reset()
+  achieve_current()
+  stub.set_opts("gate_command", "just test")
+  call("goal_set", { objective = fresh_objective("progress"), max_continuations = 10 })
+  for i = 1, 4 do
+    autocmds.ToolDone({ data = { session_id = "s1", tool = "edit", input = { path = "f" .. i .. ".py" }, duration_ms = 5, is_error = false } })
+    autocmds.TurnEnd({ data = { session_id = "s1", reason = "finished" } })
+  end
+  has(call("goal_get", {}).llm_output, "status: active")
+  stub.reset()
+end)
+
+case("max_stalled_continuations = 0 leaves only the budget", function()
+  stub.reset()
+  achieve_current()
+  stub.set_opts("gate_command", "just test")
+  stub.set_opts("max_stalled_continuations", 0)
+  call("goal_set", { objective = fresh_objective("nostall"), max_continuations = 3 })
+  for _ = 1, 3 do
+    autocmds.TurnEnd({ data = { session_id = "s1", reason = "finished" } })
+  end
+  has(call("goal_get", {}).llm_output, "status: active")
+  autocmds.TurnEnd({ data = { session_id = "s1", reason = "finished" } })
+  has(call("goal_get", {}).llm_output, "status: blocked")
+  stub.set_opts("max_stalled_continuations", nil)
+  -- Re-arm so the next case's achieve_current() can close it.
+  call("goal_update", { action = "resume" })
+  stub.reset()
+end)
+
 case("changing gate_command mid-goal refreshes the clocks (G10)", function()
   stub.reset()
   achieve_current()
